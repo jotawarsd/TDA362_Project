@@ -21,6 +21,7 @@ using namespace glm;
 #include <Model.h>
 #include "hdr.h"
 #include "fbo.h"
+#include "ParticleSystem.h"
 
 
 
@@ -89,6 +90,12 @@ mat4 fighterModelMatrix;
 
 float shipSpeed = 50;
 
+///////////////////////////////////////////////////////////////////////////////
+// Particle system
+///////////////////////////////////////////////////////////////////////////////
+ParticleSystem particle_system(100000);
+const int particles_per_frame = 64;
+
 
 void loadShaders(bool is_reload)
 {
@@ -154,7 +161,10 @@ void initialize()
 	glEnable(GL_DEPTH_TEST); // enable Z-buffering
 	glEnable(GL_CULL_FACE);  // enables backface culling
 
-
+	///////////////////////////////////////////////////////////////////////
+	// Particle system
+	///////////////////////////////////////////////////////////////////////
+	particle_system.init_gpu_data();
 
 }
 
@@ -282,6 +292,31 @@ void display(void)
 	drawBackground(viewMatrix, projMatrix);
 	drawScene(shaderProgram, viewMatrix, projMatrix, lightViewMatrix, lightProjMatrix);
 	debugDrawLight(viewMatrix, projMatrix, vec3(lightPosition));
+
+	///////////////////////////////////////////////////////////////////////////
+	// Particles: spawn, simulate and draw (milestone 1: plain green points)
+	///////////////////////////////////////////////////////////////////////////
+	for(int i = 0; i < particles_per_frame; i++)
+	{
+		// Uniformly distributed direction on the unit sphere
+		const float theta = labhelper::uniform_randf(0.f, 2.f * float(M_PI));
+		const float u = labhelper::uniform_randf(-1.f, 1.f);
+		const vec3 direction = vec3(sqrt(1.f - u * u) * cosf(theta), u, sqrt(1.f - u * u) * sinf(theta));
+
+		Particle p;
+		p.pos = vec3(0.f);
+		p.velocity = 10.f * direction;
+		p.lifetime = 0.f;
+		p.life_length = 5.f;
+		particle_system.spawn(p);
+	}
+	particle_system.process_particles(deltaTime);
+
+	// The particle data is already in view space, so only the projection is applied.
+	glUseProgram(simpleShaderProgram);
+	labhelper::setUniformSlow(simpleShaderProgram, "modelViewProjectionMatrix", projMatrix);
+	labhelper::setUniformSlow(simpleShaderProgram, "material_color", vec3(0.f, 1.f, 0.f));
+	particle_system.submit_to_gpu(viewMatrix);
 
 
 
@@ -443,6 +478,9 @@ int main(int argc, char* argv[])
 	// Free Models
 	labhelper::freeModel(fighterModel);
 	labhelper::freeModel(landingpadModel);
+
+	// Free particle GPU data while the GL context is still alive
+	particle_system.release_gpu_data();
 
 	// Shut down everything. This includes the window and all other subsystems.
 	labhelper::shutDown(g_window);

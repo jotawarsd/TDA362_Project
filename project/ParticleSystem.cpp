@@ -35,7 +35,20 @@ void ParticleSystem::init_gpu_data()
 
 void ParticleSystem::process_particles(float dt)
 {
+	// Update: move every particle and age it.
+	for (Particle& p : particles)
+	{
+		p.pos += p.velocity * dt;
+		p.lifetime += dt;
+	}
 
+	// Kill: iterate backwards, since kill() swaps the last particle into slot i
+	// and every particle after i has already been checked.
+	for (int i = (int)particles.size() - 1; i >= 0; i--)
+	{
+		if (particles[i].lifetime > particles[i].life_length)
+			kill(i);
+	}
 }
 
 void ParticleSystem::submit_to_gpu(const glm::mat4& viewMat)
@@ -62,10 +75,12 @@ void ParticleSystem::submit_to_gpu(const glm::mat4& viewMat)
 
 void ParticleSystem::spawn(Particle particle)
 {
-
-};
+	if ((int)particles.size() < max_size)
+		particles.push_back(particle);
+}
 
 void ParticleSystem::kill(int id)
 {
-	
-};
+	std::swap(particles[id], particles.back());
+	particles.pop_back();
+}
