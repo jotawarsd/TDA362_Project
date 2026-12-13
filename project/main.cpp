@@ -115,12 +115,17 @@ float particleLifeLength = 5.f;
 bool attachEmitterToShip = true;
 vec3 exhaustOffset = vec3(11.5f, 4.4f, 0.0f);
 // When attached, only emit while the ship is thrusting (the engine is "on").
-bool emitOnlyWhileThrusting = true;
+bool emitOnlyWhileThrusting = false;
 
 // Rendering: textured point sprites, or plain green points (milestone 1 debug view).
 GLuint particleProgram;
 GLuint explosionTexture = 0;
 bool drawParticlesAsDebugPoints = false;
+
+// Smoke shading
+bool shadeSmoke = true;
+vec3 smokeColor = vec3(0.6f);
+float smokeEmission = 1.0f;
 
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -403,6 +408,20 @@ void display(void)
 		labhelper::setUniformSlow(particleProgram, "P", projMatrix);
 		labhelper::setUniformSlow(particleProgram, "screen_x", float(windowWidth));
 		labhelper::setUniformSlow(particleProgram, "screen_y", float(windowHeight));
+
+		// Smoke shading: the same light, environment and camera uniforms as drawScene() sets for the
+		// ship. The environment maps are already bound to texture units 6-8 at the top of display().
+		labhelper::setUniformSlow(particleProgram, "shade_smoke", GLint(shadeSmoke ? 1 : 0));
+		labhelper::setUniformSlow(particleProgram, "smoke_color", smokeColor);
+		labhelper::setUniformSlow(particleProgram, "smoke_emission", smokeEmission);
+		labhelper::setUniformSlow(particleProgram, "point_light_color", point_light_color);
+		labhelper::setUniformSlow(particleProgram, "point_light_intensity_multiplier",
+		                          point_light_intensity_multiplier);
+		labhelper::setUniformSlow(particleProgram, "viewSpaceLightPosition",
+		                          vec3(viewMatrix * vec4(lightPosition, 1.0f)));
+		labhelper::setUniformSlow(particleProgram, "environment_multiplier", environment_multiplier);
+		labhelper::setUniformSlow(particleProgram, "viewInverse", inverse(viewMatrix));
+
 		glActiveTexture(GL_TEXTURE0);
 		glBindTexture(GL_TEXTURE_2D, explosionTexture);
 
@@ -564,6 +583,9 @@ void gui()
 		ImGui::DragFloat3("Exhaust offset", &exhaustOffset.x, 0.1f);
 		ImGui::Checkbox("Emit only while thrusting", &emitOnlyWhileThrusting);
 		ImGui::Checkbox("Debug: draw as green points", &drawParticlesAsDebugPoints);
+		ImGui::Checkbox("Shade smoke", &shadeSmoke);
+		ImGui::ColorEdit3("Smoke color", &smokeColor.x);
+		ImGui::SliderFloat("Smoke emission", &smokeEmission, 0.f, 5.f);
 	}
 
 	if(ImGui::CollapsingHeader("Ship", ImGuiTreeNodeFlags_DefaultOpen))
