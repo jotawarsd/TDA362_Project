@@ -4,6 +4,9 @@ uniform mat4 P;
 uniform float screen_x;
 uniform float screen_y;
 out float life;
+// For shading: the particle centre in view space and its approximate radius in view-space units.
+out vec3 viewSpaceCenter;
+out float viewSpaceRadius;
 void main()
 {
 	life = particle.w;
@@ -19,5 +22,13 @@ void main()
 	gl_Position = P * particle_vs;
 	// Scale the point with regard to the previosly defined scale_factor
 	// and the life (it will get larger the older it is)
-	gl_PointSize = scale_factor * mix(0.0, 5.0, pow(life, 1.0 / 4.0));
+	float size = mix(0.0, 5.0, pow(life, 1.0 / 4.0));
+	gl_PointSize = scale_factor * size;
+
+	// proj_pixel.x is screen_x * P[0][0] / w, which is twice the number of pixels covered by one
+	// view-space unit (NDC spans 2 units across the screen). With square pixels x and y are about
+	// equal, so scale_factor is roughly 4 pixels per unit. The point is then about 4 * size
+	// view-space units wide, giving a radius of about 2 * size.
+	viewSpaceCenter = particle.xyz;
+	viewSpaceRadius = 2.0 * size;
 }

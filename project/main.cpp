@@ -22,6 +22,7 @@ using namespace glm;
 #include "hdr.h"
 #include "fbo.h"
 #include "ParticleSystem.h"
+#include <stb_image.h>
 
 
 
@@ -89,12 +90,60 @@ mat4 landingPadModelMatrix;
 mat4 fighterModelMatrix;
 
 float shipSpeed = 50;
+float shipTurnSpeed = 1.5f; // radians per second
+bool shipThrusting = false; // set in handleEvents() while the thrust key is held
 
 ///////////////////////////////////////////////////////////////////////////////
 // Particle system
 ///////////////////////////////////////////////////////////////////////////////
 ParticleSystem particle_system(100000);
-const int particles_per_frame = 64;
+int particles_per_frame = 64;
+
+// Shape of the cone particles are emitted in (in emitter space).
+enum EmitterShape
+{
+	EMIT_SPHERE = 0,   // all directions
+	EMIT_FOUNTAIN = 1, // narrow cone around +Y
+	EMIT_SIDEWAYS = 2  // narrow cone around +X
+};
+int emitterShape = EMIT_SIDEWAYS;
+float particleSpeed = 10.f;
+float particleLifeLength = 5.f;
+
+// Attach the emitter to the fighter. The model's nose points along -X and its main
+// exhaust is at about (11.4, 4.4, 0) in model space, so the +X cone points out the back.
+bool attachEmitterToShip = true;
+vec3 exhaustOffset = vec3(11.5f, 4.4f, 0.0f);
+// When attached, only emit while the ship is thrusting (the engine is "on").
+bool emitOnlyWhileThrusting = false;
+
+// Rendering: textured point sprites, or plain green points (milestone 1 debug view).
+GLuint particleProgram;
+GLuint explosionTexture = 0;
+bool drawParticlesAsDebugPoints = false;
+
+// Smoke shading
+bool shadeSmoke = true;
+vec3 smokeColor = vec3(0.6f);
+float smokeEmission = 1.0f;
+
+
+///////////////////////////////////////////////////////////////////////////////
+/// Returns a random unit direction for the given emitter shape
+///////////////////////////////////////////////////////////////////////////////
+vec3 sampleEmitDirection(int shape)
+{
+	// Uniform sphere sampling: u is the coordinate along the cone axis, theta the angle around it.
+	// Restricting u to [0.95, 1] gives a narrow cone instead of the full sphere.
+	const float theta = labhelper::uniform_randf(0.f, 2.f * float(M_PI));
+	const float u = (shape == EMIT_SPHERE) ? labhelper::uniform_randf(-1.f, 1.f)
+	                                       : labhelper::uniform_randf(0.95f, 1.f);
+	const float r = sqrtf(1.f - u * u);
+
+	if(shape == EMIT_SIDEWAYS)
+		return vec3(u, r * cosf(theta), r * sinf(theta)); // axis +X
+	return vec3(r * cosf(theta), u, r * sinf(theta));     // axis +Y
+}
 
 
 void loadShaders(bool is_reload)
@@ -104,6 +153,12 @@ void loadShaders(bool is_reload)
 	if(shader != 0)
 	{
 		simpleShaderProgram = shader;
+	}
+
+	shader = labhelper::loadShaderProgram("../project/particle.vert", "../project/particle.frag", is_reload);
+	if(shader != 0)
+	{
+		particleProgram = shader;
 	}
 
 	shader = labhelper::loadShaderProgram("../project/fullscreenQuad.vert", "../project/background.frag",
@@ -165,6 +220,27 @@ void initialize()
 	// Particle system
 	///////////////////////////////////////////////////////////////////////
 	particle_system.init_gpu_data();
+
+	// Point-sprite texture for the particles
+	int w, h, comp;
+	unsigned char* image = stbi_load("../scenes/textures/explosion.png", &w, &h, &comp, STBI_rgb_alpha);
+	if(image == nullptr)
+	{
+		fprintf(stderr, "Failed to load ../scenes/textures/explosion.png\n");
+	}
+	else
+	{
+		glGenTextures(1, &explosionTexture);
+		glBindTexture(GL_TEXTURE_2D, explosionTexture);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, image);
+		stbi_image_free(image);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+		glGenerateMipmap(GL_TEXTURE_2D);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+		glBindTexture(GL_TEXTURE_2D, 0);
+	}
 
 }
 
@@ -294,32 +370,68 @@ void display(void)
 	debugDrawLight(viewMatrix, projMatrix, vec3(lightPosition));
 
 	///////////////////////////////////////////////////////////////////////////
-	// Particles: spawn, simulate and draw (milestone 1: plain green points)
+	// Particles: spawn, simulate and draw
 	///////////////////////////////////////////////////////////////////////////
-	for(int i = 0; i < particles_per_frame; i++)
-	{
-		// Uniformly distributed direction on the unit sphere
-		const float theta = labhelper::uniform_randf(0.f, 2.f * float(M_PI));
-		const float u = labhelper::uniform_randf(-1.f, 1.f);
-		const vec3 direction = vec3(sqrt(1.f - u * u) * cosf(theta), u, sqrt(1.f - u * u) * sinf(theta));
+	// Emitter frame: the fighter's model matrix when attached, otherwise the world origin.
+	const mat4 emitterMatrix = attachEmitterToShip ? fighterModelMatrix : mat4(1.f);
+	const vec3 emitterPosition = vec3(emitterMatrix * vec4(attachEmitterToShip ? exhaustOffset : vec3(0.f), 1.f));
+	const mat3 emitterRotation = mat3(emitterMatrix);
 
+	// The engine only fires while thrusting (shipThrusting is set in handleEvents()).
+	const bool emitting = !attachEmitterToShip || !emitOnlyWhileThrusting || shipThrusting;
+	const int spawnCount = emitting ? particles_per_frame : 0;
+
+	for(int i = 0; i < spawnCount; i++)
+	{
 		Particle p;
-		p.pos = vec3(0.f);
-		p.velocity = 10.f * direction;
+		p.pos = emitterPosition;
+		p.velocity = particleSpeed * normalize(emitterRotation * sampleEmitDirection(emitterShape));
 		p.lifetime = 0.f;
-		p.life_length = 5.f;
+		p.life_length = particleLifeLength;
 		particle_system.spawn(p);
 	}
 	particle_system.process_particles(deltaTime);
 
 	// The particle data is already in view space, so only the projection is applied.
-	glUseProgram(simpleShaderProgram);
-	labhelper::setUniformSlow(simpleShaderProgram, "modelViewProjectionMatrix", projMatrix);
-	labhelper::setUniformSlow(simpleShaderProgram, "material_color", vec3(0.f, 1.f, 0.f));
-	particle_system.submit_to_gpu(viewMatrix);
+	if(drawParticlesAsDebugPoints)
+	{
+		glUseProgram(simpleShaderProgram);
+		labhelper::setUniformSlow(simpleShaderProgram, "modelViewProjectionMatrix", projMatrix);
+		labhelper::setUniformSlow(simpleShaderProgram, "material_color", vec3(0.f, 1.f, 0.f));
+		particle_system.submit_to_gpu(viewMatrix);
+	}
+	else
+	{
+		// Textured point sprites: the vertex shader sizes each point from its depth and age,
+		// the fragment shader textures it with gl_PointCoord and fades it out with age.
+		glUseProgram(particleProgram);
+		labhelper::setUniformSlow(particleProgram, "P", projMatrix);
+		labhelper::setUniformSlow(particleProgram, "screen_x", float(windowWidth));
+		labhelper::setUniformSlow(particleProgram, "screen_y", float(windowHeight));
 
+		// Smoke shading: the same light, environment and camera uniforms as drawScene() sets for the
+		// ship. The environment maps are already bound to texture units 6-8 at the top of display().
+		labhelper::setUniformSlow(particleProgram, "shade_smoke", GLint(shadeSmoke ? 1 : 0));
+		labhelper::setUniformSlow(particleProgram, "smoke_color", smokeColor);
+		labhelper::setUniformSlow(particleProgram, "smoke_emission", smokeEmission);
+		labhelper::setUniformSlow(particleProgram, "point_light_color", point_light_color);
+		labhelper::setUniformSlow(particleProgram, "point_light_intensity_multiplier",
+		                          point_light_intensity_multiplier);
+		labhelper::setUniformSlow(particleProgram, "viewSpaceLightPosition",
+		                          vec3(viewMatrix * vec4(lightPosition, 1.0f)));
+		labhelper::setUniformSlow(particleProgram, "environment_multiplier", environment_multiplier);
+		labhelper::setUniformSlow(particleProgram, "viewInverse", inverse(viewMatrix));
 
+		glActiveTexture(GL_TEXTURE0);
+		glBindTexture(GL_TEXTURE_2D, explosionTexture);
 
+		glEnable(GL_PROGRAM_POINT_SIZE);
+		glEnable(GL_BLEND);
+		glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+		particle_system.submit_to_gpu(viewMatrix); // sorted back to front for correct blending
+		glDisable(GL_BLEND);
+		glDisable(GL_PROGRAM_POINT_SIZE);
+	}
 }
 
 
@@ -422,6 +534,28 @@ bool handleEvents(void)
 	{
 		cameraPosition += cameraSpeed * deltaTime * worldUp;
 	}
+
+	// Ship controls (arrow keys; WASD/QE move the camera). Transformations are applied in the
+	// ship's own model space by right-multiplying, so "forward" and "up" follow the ship.
+	// The ship model's nose points along -X.
+	shipThrusting = false;
+	if(state[SDL_SCANCODE_UP])
+	{
+		fighterModelMatrix = fighterModelMatrix * translate(vec3(-shipSpeed * deltaTime, 0.f, 0.f));
+		shipThrusting = true;
+	}
+	if(state[SDL_SCANCODE_DOWN])
+	{
+		fighterModelMatrix = fighterModelMatrix * translate(vec3(shipSpeed * deltaTime, 0.f, 0.f));
+	}
+	if(state[SDL_SCANCODE_LEFT])
+	{
+		fighterModelMatrix = fighterModelMatrix * rotate(shipTurnSpeed * deltaTime, vec3(0.f, 1.f, 0.f));
+	}
+	if(state[SDL_SCANCODE_RIGHT])
+	{
+		fighterModelMatrix = fighterModelMatrix * rotate(-shipTurnSpeed * deltaTime, vec3(0.f, 1.f, 0.f));
+	}
 	return quitEvent;
 }
 
@@ -434,6 +568,36 @@ void gui()
 	// ----------------- Set variables --------------------------
 	ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 1000.0f / ImGui::GetIO().Framerate,
 	            ImGui::GetIO().Framerate);
+
+	if(ImGui::CollapsingHeader("Particles", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		ImGui::RadioButton("Sphere", &emitterShape, EMIT_SPHERE);
+		ImGui::SameLine();
+		ImGui::RadioButton("Fountain (+Y)", &emitterShape, EMIT_FOUNTAIN);
+		ImGui::SameLine();
+		ImGui::RadioButton("Sideways (+X)", &emitterShape, EMIT_SIDEWAYS);
+		ImGui::SliderInt("Particles per frame", &particles_per_frame, 0, 512);
+		ImGui::SliderFloat("Speed", &particleSpeed, 0.f, 50.f);
+		ImGui::SliderFloat("Life length (s)", &particleLifeLength, 0.1f, 10.f);
+		ImGui::Checkbox("Attach emitter to ship", &attachEmitterToShip);
+		ImGui::DragFloat3("Exhaust offset", &exhaustOffset.x, 0.1f);
+		ImGui::Checkbox("Emit only while thrusting", &emitOnlyWhileThrusting);
+		ImGui::Checkbox("Debug: draw as green points", &drawParticlesAsDebugPoints);
+		ImGui::Checkbox("Shade smoke", &shadeSmoke);
+		ImGui::ColorEdit3("Smoke color", &smokeColor.x);
+		ImGui::SliderFloat("Smoke emission", &smokeEmission, 0.f, 5.f);
+	}
+
+	if(ImGui::CollapsingHeader("Ship", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		ImGui::Text("Arrow keys: Up = thrust, Down = reverse, Left/Right = turn");
+		ImGui::SliderFloat("Ship speed", &shipSpeed, 0.f, 150.f);
+		ImGui::SliderFloat("Turn speed (rad/s)", &shipTurnSpeed, 0.f, 5.f);
+		if(ImGui::Button("Reset ship"))
+		{
+			fighterModelMatrix = translate(15.0f * worldUp);
+		}
+	}
 	// ----------------------------------------------------------
 }
 
@@ -481,6 +645,7 @@ int main(int argc, char* argv[])
 
 	// Free particle GPU data while the GL context is still alive
 	particle_system.release_gpu_data();
+	glDeleteTextures(1, &explosionTexture);
 
 	// Shut down everything. This includes the window and all other subsystems.
 	labhelper::shutDown(g_window);
