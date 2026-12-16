@@ -54,7 +54,7 @@ GLuint backgroundProgram;
 ///////////////////////////////////////////////////////////////////////////////
 // Environment
 ///////////////////////////////////////////////////////////////////////////////
-float environment_multiplier = 1.5f;
+float environment_multiplier = 1.2f;
 GLuint environmentMap, irradianceMap, reflectionMap;
 const std::string envmap_base_name = "001";
 
@@ -64,11 +64,7 @@ const std::string envmap_base_name = "001";
 vec3 lightPosition;
 vec3 point_light_color = vec3(1.f, 1.f, 1.f);
 
-float point_light_intensity_multiplier = 10000.0f;
-
-
-
-
+float point_light_intensity_multiplier = 1000.0f;
 
 ///////////////////////////////////////////////////////////////////////////////
 // Camera parameters.
@@ -96,8 +92,11 @@ bool shipThrusting = false; // set in handleEvents() while the thrust key is hel
 ///////////////////////////////////////////////////////////////////////////////
 // Particle system
 ///////////////////////////////////////////////////////////////////////////////
-ParticleSystem particle_system(100000);
+// Capacity for the B4 stress test (1M+ live particles). Memory: about 32 MB on the CPU and 32 MB for
+// the GL buffer; the CUDA backend adds about 160 MB of GPU memory.
+ParticleSystem particle_system(2000000);
 int particles_per_frame = 64;
+float spawnMs = 0.f; // CPU time of the spawn loop in display(), shown in the GUI and the benchmark
 
 // Shape of the cone particles are emitted in (in emitter space).
 enum EmitterShape
@@ -381,15 +380,31 @@ void display(void)
 	const bool emitting = !attachEmitterToShip || !emitOnlyWhileThrusting || shipThrusting;
 	const int spawnCount = emitting ? particles_per_frame : 0;
 
-	for(int i = 0; i < spawnCount; i++)
+	const auto spawnStart = std::chrono::high_resolution_clock::now();
+	if(particle_system.uses_gpu_emission())
 	{
-		Particle p;
-		p.pos = emitterPosition;
-		p.velocity = particleSpeed * normalize(emitterRotation * sampleEmitDirection(emitterShape));
-		p.lifetime = 0.f;
-		p.life_length = particleLifeLength;
-		particle_system.spawn(p);
+		// CUDA backend: describe the batch once; the emit kernel samples the directions on the GPU.
+		ParticleEmitter emitter;
+		emitter.position = emitterPosition;
+		emitter.rotation = emitterRotation;
+		emitter.shape = emitterShape;
+		emitter.speed = particleSpeed;
+		emitter.life_length = particleLifeLength;
+		particle_system.emit(emitter, spawnCount);
 	}
+	else
+	{
+		for(int i = 0; i < spawnCount; i++)
+		{
+			Particle p;
+			p.pos = emitterPosition;
+			p.velocity = particleSpeed * normalize(emitterRotation * sampleEmitDirection(emitterShape));
+			p.lifetime = 0.f;
+			p.life_length = particleLifeLength;
+			particle_system.spawn(p);
+		}
+	}
+	spawnMs = std::chrono::duration<float, std::milli>(std::chrono::high_resolution_clock::now() - spawnStart).count();
 	particle_system.process_particles(deltaTime);
 
 	// The particle data is already in view space, so only the projection is applied.
@@ -576,7 +591,7 @@ void gui()
 		ImGui::RadioButton("Fountain (+Y)", &emitterShape, EMIT_FOUNTAIN);
 		ImGui::SameLine();
 		ImGui::RadioButton("Sideways (+X)", &emitterShape, EMIT_SIDEWAYS);
-		ImGui::SliderInt("Particles per frame", &particles_per_frame, 0, 512);
+		ImGui::SliderInt("Particles per frame", &particles_per_frame, 0, 20000);
 		ImGui::SliderFloat("Speed", &particleSpeed, 0.f, 50.f);
 		ImGui::SliderFloat("Life length (s)", &particleLifeLength, 0.1f, 10.f);
 		ImGui::Checkbox("Attach emitter to ship", &attachEmitterToShip);
@@ -586,6 +601,40 @@ void gui()
 		ImGui::Checkbox("Shade smoke", &shadeSmoke);
 		ImGui::ColorEdit3("Smoke color", &smokeColor.x);
 		ImGui::SliderFloat("Smoke emission", &smokeEmission, 0.f, 5.f);
+	}
+
+	if(ImGui::CollapsingHeader("CUDA", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+#ifdef USE_CUDA
+		if(particle_system.cuda_available())
+		{
+			// ImGui identifies widgets by their label, and CollapsingHeader does not open a new ID
+			// scope: without PushID the "CUDA" radio button would share its ID with the "CUDA"
+			// header above and its clicks would be swallowed by the header.
+			ImGui::PushID("backend");
+			ImGui::RadioButton("CPU", &particle_system.backend, PARTICLES_CPU);
+			ImGui::SameLine();
+			ImGui::RadioButton("CUDA", &particle_system.backend, PARTICLES_CUDA);
+			ImGui::PopID();
+		}
+		else
+		{
+			ImGui::Text("CUDA unavailable (see the console). Using the CPU backend.");
+		}
+#else
+		ImGui::Text("Built without CUDA (PROJECT_USE_CUDA=OFF). Using the CPU backend.");
+#endif
+		const ParticleTimings& t = particle_system.timings();
+		ImGui::Text("Live particles: %d / %d", particle_system.num_alive(), particle_system.capacity());
+		ImGui::Text("CPU spawn / emit:        %7.3f ms", spawnMs);
+		ImGui::Text("CPU process_particles:   %7.3f ms", t.cpu_process_ms);
+		ImGui::Text("CPU submit_to_gpu:       %7.3f ms", t.cpu_submit_ms);
+		if(particle_system.active_backend() == PARTICLES_CUDA)
+		{
+			ImGui::Text("GPU emit + update:       %7.3f ms", t.gpu_simulate_ms);
+			ImGui::Text("GPU keys + sort + verts: %7.3f ms", t.gpu_vertices_ms);
+		}
+		ImGui::Text("Release builds only give meaningful numbers.");
 	}
 
 	if(ImGui::CollapsingHeader("Ship", ImGuiTreeNodeFlags_DefaultOpen))
@@ -601,22 +650,162 @@ void gui()
 	// ----------------------------------------------------------
 }
 
+///////////////////////////////////////////////////////////////////////////////
+/// Benchmark (B4): run `project.exe --benchmark` (in a Release build).
+/// Runs the CPU and the CUDA backend at about 10k, 100k and 1M live particles and prints a table.
+/// The simulation uses a fixed time step of 1/60 s, so the number of live particles is the same for
+/// both backends whatever their frame rate.
+///////////////////////////////////////////////////////////////////////////////
+namespace benchmark
+{
+struct Run
+{
+	int backend;
+	int perFrame;
+};
+struct Result
+{
+	Run run;
+	double alive, spawn, process, submit, gpuSimulate, gpuVertices, frame;
+};
+
+const int warmupFrames = 330;  // longer than one 5 s particle life (300 frames), so the count is steady
+const int measureFrames = 60;  // averaged
+std::vector<Run> runs;
+std::vector<Result> results;
+Result acc;
+int runIndex = -1;
+int frameInRun = 0;
+bool active = false;
+
+const char* backendName(int b)
+{
+	return b == PARTICLES_CUDA ? "CUDA" : "CPU";
+}
+
+void beginRun(int i)
+{
+	runIndex = i;
+	frameInRun = 0;
+	acc = Result{runs[i], 0, 0, 0, 0, 0, 0, 0};
+	particles_per_frame = runs[i].perFrame;
+	particle_system.backend = runs[i].backend;
+	particle_system.clear();
+	printf("Benchmark run %d/%d: %s, %d particles per frame...\n", i + 1, int(runs.size()),
+	       backendName(runs[i].backend), runs[i].perFrame);
+	fflush(stdout);
+}
+
+/// sprites = false: 1-pixel points, which keeps drawing cost out of the measurement.
+/// sprites = true: the real textured, blended point sprites, as seen in the normal view.
+void start(bool sprites)
+{
+	active = true;
+	SDL_GL_SetSwapInterval(0); // no vsync, so frame times are not capped at the display rate
+	attachEmitterToShip = true;
+	emitOnlyWhileThrusting = false;
+	particleLifeLength = 5.f;
+	drawParticlesAsDebugPoints = !sprites;
+	printf("Benchmark: %s\n", sprites ? "textured point sprites (--sprites)" : "1-pixel debug points");
+
+	// Points: about 10k, 100k and 1M live particles (rate * 300 frames per 5 s life).
+	// Sprites: the default 64 per frame (about 19k) and about 100k.
+	const std::vector<int> rates = sprites ? std::vector<int>{64, 334} : std::vector<int>{34, 334, 3334};
+	for(int rate : rates)
+	{
+		runs.push_back({PARTICLES_CPU, rate});
+		if(particle_system.cuda_available())
+			runs.push_back({PARTICLES_CUDA, rate});
+	}
+	beginRun(0);
+}
+
+void printResults()
+{
+	printf("\nParticle benchmark (averages over %d frames, times in ms)\n", measureFrames);
+	printf("%-8s %9s %9s %8s %9s %9s %9s %9s %9s\n", "backend", "per frame", "alive", "spawn", "process",
+	       "submit", "gpu sim", "gpu vert", "frame");
+	for(const Result& r : results)
+	{
+		printf("%-8s %9d %9.0f %8.3f %9.3f %9.3f %9.3f %9.3f %9.3f\n", backendName(r.run.backend), r.run.perFrame,
+		       r.alive, r.spawn, r.process, r.submit, r.gpuSimulate, r.gpuVertices, r.frame);
+	}
+	printf("\nspawn/process/submit: CPU wall-clock time of the spawn loop, process_particles and submit_to_gpu.\n"
+	       "gpu sim / gpu vert: GPU time of update_and_compact and of depth keys + radix sort + write_vertices.\n"
+	       "frame: whole frame, vsync off.\n");
+	fflush(stdout);
+}
+
+/// Call once per frame after swapping buffers. Returns true when the benchmark is finished.
+bool endFrame(float frameMs)
+{
+	frameInRun++;
+	if(frameInRun > warmupFrames)
+	{
+		const ParticleTimings& t = particle_system.timings();
+		acc.alive += particle_system.num_alive();
+		acc.spawn += spawnMs;
+		acc.process += t.cpu_process_ms;
+		acc.submit += t.cpu_submit_ms;
+		acc.gpuSimulate += t.gpu_simulate_ms;
+		acc.gpuVertices += t.gpu_vertices_ms;
+		acc.frame += frameMs;
+	}
+	if(frameInRun < warmupFrames + measureFrames)
+		return false;
+
+	const double n = measureFrames;
+	acc.alive /= n;
+	acc.spawn /= n;
+	acc.process /= n;
+	acc.submit /= n;
+	acc.gpuSimulate /= n;
+	acc.gpuVertices /= n;
+	acc.frame /= n;
+	results.push_back(acc);
+
+	if(runIndex + 1 < int(runs.size()))
+	{
+		beginRun(runIndex + 1);
+		return false;
+	}
+	printResults();
+	return true;
+}
+} // namespace benchmark
+
 int main(int argc, char* argv[])
 {
 	g_window = labhelper::init_window_SDL("OpenGL Project");
 
 	initialize();
 
+	bool runBenchmark = false, benchmarkSprites = false;
+	for(int i = 1; i < argc; i++)
+	{
+		const std::string arg = argv[i];
+		runBenchmark = runBenchmark || arg == "--benchmark";
+		benchmarkSprites = benchmarkSprites || arg == "--sprites";
+	}
+	if(runBenchmark)
+		benchmark::start(benchmarkSprites);
+
 	bool stopRendering = false;
 	auto startTime = std::chrono::system_clock::now();
 
 	while(!stopRendering)
 	{
+		const auto frameStart = std::chrono::high_resolution_clock::now();
+
 		//update currentTime
 		std::chrono::duration<float> timeSinceStart = std::chrono::system_clock::now() - startTime;
 		previousTime = currentTime;
 		currentTime = timeSinceStart.count();
 		deltaTime = currentTime - previousTime;
+		if(benchmark::active)
+		{
+			deltaTime = 1.f / 60.f; // fixed step: same particle count for every backend
+		}
 
 		// Inform imgui of new frame
 		ImGui_ImplSdlGL3_NewFrame(g_window);
@@ -638,6 +827,14 @@ int main(int argc, char* argv[])
 
 		// Swap front and back buffer. This frame will now been displayed.
 		labhelper::swapWindow(g_window);
+
+		if(benchmark::active)
+		{
+			const float frameMs = std::chrono::duration<float, std::milli>(
+			                          std::chrono::high_resolution_clock::now() - frameStart).count();
+			if(benchmark::endFrame(frameMs))
+				stopRendering = true;
+		}
 	}
 	// Free Models
 	labhelper::freeModel(fighterModel);
